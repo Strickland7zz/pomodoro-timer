@@ -1,0 +1,1202 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>番茄钟 - Pomodoro Timer</title>
+<style>
+  /* =========================================================================
+   * CSS 全局重置
+   * 统一盒模型为 border-box，清除所有元素默认内外边距
+   * ========================================================================= */
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --color-work: #e74c3c;
+    --color-shortBreak: #4caf50;
+    --color-longBreak: #5b9bd5;
+    --color-work-badge: #ffb3b3;
+    --color-shortBreak-badge: #b3e0b3;
+    --color-longBreak-badge: #b3d4ff;
+  }
+
+  /* =========================================================================
+   * 页面背景
+   * 使用径向渐变模拟桌面木纹效果，中心偏上较亮，四周变暗
+   * 禁止文本选择避免用户误选计时器数字
+   * ========================================================================= */
+  body {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background:
+      radial-gradient(ellipse at 50% 30%, #5a3d2b 0%, #3e2216 100%);
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+    overflow: hidden;
+  }
+
+  /* =========================================================================
+   * 木纹纹理叠加层 (body::before)
+   * 在背景上叠加横向细纹和纵向宽纹，模拟真实木纹桌面质感
+   * pointer-events: none 确保不阻挡下方元素的点击事件
+   * ========================================================================= */
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background:
+      repeating-linear-gradient(
+        90deg,
+        transparent, transparent 2px,
+        rgba(0,0,0,0.03) 2px, rgba(0,0,0,0.03) 4px
+      ),
+      repeating-linear-gradient(
+        0deg,
+        transparent, transparent 40px,
+        rgba(255,255,255,0.02) 40px, rgba(255,255,255,0.02) 41px
+      );
+    pointer-events: none;
+  }
+
+  /* =========================================================================
+   * .app - 主容器
+   * 纵向弹性布局，所有子元素水平居中，间距 32px
+   * ========================================================================= */
+  .app {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 32px;
+  }
+
+  /* =========================================================================
+   * 模式标签 (Mode Badge)
+   * 显示当前处于「专注」「短休息」「长休息」哪种模式
+   * 毛玻璃效果: backdrop-filter + 半透明背景
+   * 通过 .work / .shortBreak / .longBreak 修改文字颜色
+   * ========================================================================= */
+  .mode-badge {
+    padding: 8px 24px;
+    border-radius: 20px;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: 2px;
+    color: #fff;
+    background: rgba(255,255,255,0.12);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(255,255,255,0.15);
+    transition: all 0.35s ease;
+  }
+  .mode-badge.work { color: var(--color-work-badge); }
+  .mode-badge.shortBreak { color: var(--color-shortBreak-badge); }
+  .mode-badge.longBreak { color: var(--color-longBreak-badge); }
+
+  /* =========================================================================
+   * 表盘容器 (Dial Container)
+   * 320×320px 正方形，容纳 SVG 圆环 + 番茄中心 + 茎叶装饰
+   * ========================================================================= */
+  .dial-container {
+    position: relative;
+    width: 320px;
+    height: 320px;
+    contain: strict;  /* 将布局/绘制限定在此子树内，避免计时器更新触发全局重排 */
+  }
+
+  /* -------------------------------------------------------------------------
+   * 表盘投影 (dial-shadow)
+   * 在番茄下方投射柔和的圆形阴影，增强立体悬浮感
+   * ------------------------------------------------------------------------- */
+  .dial-shadow {
+    position: absolute;
+    inset: -12px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 45% 40%, rgba(0,0,0,0.3), rgba(0,0,0,0.6));
+    filter: blur(16px);
+    transform: translateY(6px);
+  }
+
+  .dial {
+    position: relative;
+    width: 100%;
+    height: 100%;
+  }
+
+  /* -------------------------------------------------------------------------
+   * SVG 画布旋转 -90°
+   * SVG 圆环默认从 3 点钟方向 (右侧) 开始绘制
+   * 旋转 -90° 后起点变为 12 点钟方向 (顶部)，符合钟表习惯
+   * ------------------------------------------------------------------------- */
+  .dial svg {
+    width: 100%;
+    height: 100%;
+    transform: rotate(-90deg);
+  }
+
+  /* -------------------------------------------------------------------------
+   * 背景轨道环 (dial-bg)
+   * 半透明深色圆环，作为进度条的「底色轨道」
+   * ------------------------------------------------------------------------- */
+  .dial-bg {
+    fill: none;
+    stroke: rgba(0,0,0,0.15);
+    stroke-width: 12;
+  }
+
+  /* -------------------------------------------------------------------------
+   * 进度环 (dial-progress)
+   * 使用 SVG stroke-dasharray + stroke-dashoffset 技巧实现圆弧进度
+   * JS 动态修改 stroke-dashoffset，值越小 → 弧线越长 → 剩余时间越少
+   * stroke-linecap: round 使端点圆润
+   * ------------------------------------------------------------------------- */
+  .dial-progress {
+    fill: none;
+    stroke-width: 12;
+    stroke-linecap: round;
+    transition: stroke-dashoffset 0.3s linear, stroke 0.5s ease;
+  }
+  .dial-progress.work { stroke: var(--color-work); }
+  .dial-progress.shortBreak { stroke: var(--color-shortBreak); }
+  .dial-progress.longBreak { stroke: var(--color-longBreak); }
+
+  /* -------------------------------------------------------------------------
+   * 发光环 (dial-glow)
+   * 与进度环同步变化，但 stroke-width 更细 + blur(4px) 模糊
+   * 营造外发光视觉效果，让进度条看起来有霓虹光晕
+   * ------------------------------------------------------------------------- */
+  .dial-glow {
+    fill: none;
+    stroke-width: 6;
+    stroke-linecap: round;
+    opacity: 0.35;
+    filter: blur(4px);
+    transition: stroke-dashoffset 0.3s linear, stroke 0.5s ease;
+  }
+  .dial-glow.work { stroke: var(--color-work); }
+  .dial-glow.shortBreak { stroke: var(--color-shortBreak); }
+  .dial-glow.longBreak { stroke: var(--color-longBreak); }
+
+  /* -------------------------------------------------------------------------
+   * 刻度线 (Tick Marks)
+   * 60 条刻度线均匀分布在表盘圆周上
+   * .major = 整点刻度 (每 5 格一条)，更亮更粗
+   * ------------------------------------------------------------------------- */
+  .tick {
+    stroke: rgba(255,255,255,0.12);
+    stroke-width: 2;
+    stroke-linecap: round;
+  }
+  .tick.major {
+    stroke: rgba(255,255,255,0.25);
+    stroke-width: 3;
+  }
+
+  /* -------------------------------------------------------------------------
+   * 番茄中心球体 (dial-center)
+   * 径向渐变模拟立体球面: 左上角高光 → 中间主色 → 右下角暗部
+   * box-shadow: 内阴影(凹陷立体感) + 外阴影(悬浮感)
+   * 通过 .shortBreak / .longBreak 切换不同颜色
+   * ------------------------------------------------------------------------- */
+  .dial-center {
+    position: absolute;
+    inset: 16px;                                 /* 距离容器边缘 16px，比 SVG 圆环内缩 */
+    border-radius: 50%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 45% 38%,  /* 高光偏左上 */
+      #f5564a 0%, #d9443a 35%, #c0392b 70%, #a33025 100%);
+    box-shadow:
+      inset 0 -8px 20px rgba(0,0,0,0.3),        /* 底部内阴影: 球体暗面 */
+      inset 0 4px 12px rgba(255,255,255,0.15),   /* 顶部内阴影: 反光 */
+      0 4px 20px rgba(0,0,0,0.4);               /* 外投影: 悬浮感 */
+    transition: background 0.5s ease;
+  }
+  .dial-center.shortBreak {
+    background: radial-gradient(circle at 45% 38%,
+      #66d96a 0%, #4caf50 35%, #388e3c 70%, #2e7d32 100%);
+  }
+  .dial-center.longBreak {
+    background: radial-gradient(circle at 45% 38%,
+      #6db3e8 0%, #5b9bd5 35%, #3a7cc3 70%, #2d62a0 100%);
+  }
+
+  /* -------------------------------------------------------------------------
+   * 番茄茎 (Stem)
+   * 表盘顶部中央的绿色小柱子，模拟番茄的茎
+   * z-index: 2 确保在叶子之上
+   * ------------------------------------------------------------------------- */
+  .stem {
+    position: absolute;
+    top: -18px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 28px;
+    height: 30px;
+    background: radial-gradient(circle at 50% 60%, #5a8a3c, #3d6b28);
+    border-radius: 50% 50% 30% 30%;
+    box-shadow: 0 2px 4px rgba(0,0,0,0.3);
+    z-index: 2;
+  }
+  .stem::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 10px;
+    height: 10px;
+    background: #6da344;
+    border-radius: 50%;
+  }
+
+  /* -------------------------------------------------------------------------
+   * 番茄叶子 (Leaf)
+   * 茎旁边的小绿叶，border-radius 捏出叶片造型，rotate 微旋
+   * ------------------------------------------------------------------------- */
+  .leaf {
+    position: absolute;
+    top: -22px;
+    left: calc(50% + 12px);
+    width: 20px;
+    height: 14px;
+    background: radial-gradient(ellipse at 50% 40%, #5a9a3c, #3d7a28);
+    border-radius: 50% 5px 50% 50%;
+    transform: rotate(-20deg);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+    z-index: 1;
+  }
+
+  /* -------------------------------------------------------------------------
+   * 球面高光反射 (dial-center::before)
+   * 伪元素在球体左上方绘制一个椭圆形半透明白色光斑
+   * 模拟光源照射在光滑番茄表面的高光反射
+   * ------------------------------------------------------------------------- */
+  .dial-center::before {
+    content: '';
+    position: absolute;
+    top: 16%;
+    left: 22%;
+    width: 30%;
+    height: 20%;
+    background: radial-gradient(ellipse, rgba(255,255,255,0.35), transparent);
+    border-radius: 50%;
+    transform: rotate(-15deg);
+  }
+
+  /* -------------------------------------------------------------------------
+   * 计时器数字 (timer-text)
+   * 等宽字体确保数字切换时不会抖动 (tabular-nums)
+   * text-shadow 增强可读性
+   * ------------------------------------------------------------------------- */
+  .timer-text {
+    font-size: 64px;
+    font-weight: 700;
+    color: #fff;
+    text-shadow: 0 2px 6px rgba(0,0,0,0.3);
+    letter-spacing: 2px;
+    z-index: 1;
+    font-variant-numeric: tabular-nums;          /* 等宽数字, 防止 1 和 0 切换时宽度变化 */
+    font-family: 'SF Mono', 'Cascadia Code', 'Consolas', monospace;
+  }
+
+  /* -------------------------------------------------------------------------
+   * 阶段标签 (phase-label)
+   * 计时器下方的小字，显示「工作时间」「短休息」「长休息」
+   * ------------------------------------------------------------------------- */
+  .phase-label {
+    font-size: 13px;
+    color: rgba(255,255,255,0.75);
+    letter-spacing: 3px;
+    z-index: 1;
+    margin-top: 2px;
+  }
+
+  /* =========================================================================
+   * 控制按钮区域 (Controls)
+   * 水平排列: [重置] [开始/暂停] [跳过]
+   * ========================================================================= */
+  .controls {
+    display: flex;
+    gap: 16px;
+    align-items: center;
+  }
+
+  .btn {
+    padding: 14px 32px;
+    border: none;
+    border-radius: 30px;
+    font-size: 16px;
+    font-weight: 600;
+    cursor: pointer;
+    letter-spacing: 1px;
+    transition: all 0.2s ease;
+    outline: none;
+    position: relative;
+  }
+
+  /* -------------------------------------------------------------------------
+   * 开始/暂停按钮 (.btn-start)
+   * 默认红色渐变，底部深色细边模拟厚度
+   * hover 时上浮 2px 并增强阴影
+   * active 时下沉 1px 模拟按压反馈
+   * .pause 状态切换为橙黄色渐变
+   * ------------------------------------------------------------------------- */
+  .btn-start {
+    min-width: 140px;
+    color: #fff;
+    background: linear-gradient(180deg, #e74c3c 0%, #c0392b 100%);
+    box-shadow: 0 4px 14px rgba(231,76,60,0.4), 0 2px 0 #8b1a1a;
+  }
+  .btn-start:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(231,76,60,0.5), 0 2px 0 #8b1a1a; }
+  .btn-start:active { transform: translateY(1px); box-shadow: 0 2px 6px rgba(231,76,60,0.3), 0 1px 0 #8b1a1a; }
+
+  .btn-start.pause {
+    background: linear-gradient(180deg, #f39c12 0%, #e67e22 100%);
+    box-shadow: 0 4px 14px rgba(243,156,18,0.4), 0 2px 0 #935610;
+  }
+
+  /* 圆形图标按钮共享基类 */
+  .btn-icon {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .btn-reset {
+    color: rgba(255,255,255,0.7);
+    background: rgba(255,255,255,0.1);
+    border: 1px solid rgba(255,255,255,0.15);
+    font-size: 20px;
+  }
+  .btn-reset:hover {
+    background: rgba(255,255,255,0.18);
+    color: #fff;
+  }
+
+  .btn-skip {
+    color: rgba(255,255,255,0.5);
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.08);
+    font-size: 18px;
+  }
+  .btn-skip:hover {
+    background: rgba(255,255,255,0.14);
+    color: rgba(255,255,255,0.8);
+  }
+
+  /* =========================================================================
+   * 今日统计 (Stats)
+   * 一行小圆点表示今天完成的番茄数
+   * .done 圆点变为红色并带有光晕
+   * 每 4 个圆点后多留间距 (nth-child(4n))，视觉上分组
+   * ========================================================================= */
+  .stats {
+    display: flex;
+    gap: 8px;
+  }
+
+  .stat-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: rgba(255,255,255,0.2);            /* 未完成: 暗淡 */
+    transition: all 0.4s ease;
+  }
+  .stat-dot.done {
+    background: #e74c3c;                          /* 已完成: 红色 */
+    box-shadow: 0 0 8px rgba(231,76,60,0.5);      /* 光晕强调 */
+  }
+  .stat-dot:nth-child(4n) {
+    margin-right: 6px;                            /* 每 4 个一组，组间多 6px 间距 */
+  }
+
+  .stat-label {
+    font-size: 12px;
+    color: rgba(255,255,255,0.4);
+    letter-spacing: 1px;
+    text-align: center;
+  }
+
+  /* =========================================================================
+   * 设置面板 (Settings)
+   * 点击 ▼ 按钮展开/折叠
+   * 使用 max-height + opacity 双过渡实现平滑动画
+   * (不能直接过渡到 height: auto，所以用 max-height 取巧)
+   * ========================================================================= */
+  .settings-toggle {
+    margin-top: -8px;
+    background: none;
+    border: none;
+    color: rgba(255,255,255,0.35);
+    font-size: 24px;
+    cursor: pointer;
+    padding: 8px;
+    transition: color 0.2s, transform 0.3s;
+  }
+  .settings-toggle:hover { color: rgba(255,255,255,0.7); }
+  .settings-toggle.open { transform: rotate(180deg); }  /* 展开时箭头翻转 180° */
+
+  /* 折叠状态: max-height: 0, opacity: 0, 内容不可见 */
+  .settings-panel {
+    max-height: 0;
+    overflow: hidden;
+    transition: max-height 0.4s ease, opacity 0.3s ease, margin 0.3s ease;
+    opacity: 0;
+    margin-top: 0;
+  }
+  /* 展开状态: max-height 足够大以容纳内容, opacity: 1 */
+  .settings-panel.show {
+    max-height: 300px;
+    opacity: 1;
+    margin-top: 8px;
+  }
+
+  .settings-card {
+    background: rgba(255,255,255,0.06);
+    backdrop-filter: blur(12px);                   /* 毛玻璃卡片 */
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 16px;
+    padding: 24px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    min-width: 300px;
+  }
+
+  /* 每行: 标签 + 滑块 + 数值 */
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .setting-label {
+    font-size: 13px;
+    color: rgba(255,255,255,0.65);
+    letter-spacing: 1px;
+    white-space: nowrap;
+  }
+
+  .setting-value {
+    font-size: 13px;
+    font-weight: 600;
+    color: rgba(255,255,255,0.85);
+    min-width: 44px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    font-family: 'SF Mono', 'Cascadia Code', 'Consolas', monospace;
+  }
+
+  /* 自定义滑块样式，覆盖浏览器默认外观 */
+  input[type="range"] {
+    -webkit-appearance: none;
+    flex: 1;
+    height: 6px;
+    border-radius: 3px;
+    background: rgba(255,255,255,0.15);            /* 轨道 */
+    outline: none;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: #e74c3c;                           /* 滑块: 红色圆形 */
+    cursor: pointer;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+  }
+
+  /* =========================================================================
+   * Toast 提示
+   * 从屏幕顶部弹出，弹性动画 (cubic-bezier 回弹效果)
+   * 2.5 秒后自动消失
+   * ========================================================================= */
+  .toast {
+    position: fixed;
+    top: 24px;
+    left: 50%;
+    transform: translateX(-50%) translateY(-120px);  /* 默认隐藏在屏幕上方 */
+    background: rgba(0,0,0,0.85);
+    color: #fff;
+    padding: 12px 28px;
+    border-radius: 24px;
+    font-size: 14px;
+    letter-spacing: 1px;
+    transition: transform 0.35s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+    z-index: 100;
+    pointer-events: none;                            /* 不阻挡点击 */
+  }
+  .toast.show {
+    transform: translateX(-50%) translateY(0);       /* 滑入可视区域 */
+  }
+</style>
+</head>
+<body>
+
+<!-- =========================================================================
+  整体布局: 纵向排列
+  [模式标签] → [番茄表盘 + 茎叶] → [控制按钮] → [统计点] → [设置]
+  ========================================================================= -->
+<div class="app">
+
+  <!-- =======================================================================
+  模式标签
+  显示当前阶段: 「专 注」「短休息」「长休息」
+  默认红色 work 模式，JS 会根据状态切换 class
+  ======================================================================= -->
+  <div class="mode-badge work" id="modeBadge">专 注</div>
+
+  <!-- =======================================================================
+  番茄表盘区域
+  包含: 投影 → 茎 → 叶子 → SVG 圆环 → 中心球体
+  ======================================================================= -->
+  <div class="dial-container">
+    <!-- 底部投影: 营造悬浮感 -->
+    <div class="dial-shadow"></div>
+
+    <!-- 番茄茎: 表盘顶部中央的绿色小柱 -->
+    <div class="stem"></div>
+
+    <!-- 番茄叶: 茎旁边的小绿叶装饰 -->
+    <div class="leaf"></div>
+
+    <!-- 表盘主体 -->
+    <div class="dial" id="dial">
+      <!--
+        SVG 画布 (200×200 viewBox)
+        整体旋转 -90° 使进度环从 12 点钟方向开始
+        从内到外: 刻度线 → 背景轨道 → 发光环 → 进度环
+      -->
+      <svg viewBox="0 0 200 200">
+        <!-- 60 条刻度线，由 JS 动态生成 (drawTicks) -->
+        <g id="ticks"></g>
+        <!-- 背景轨道: 半透明深色圆环 -->
+        <circle class="dial-bg" cx="100" cy="100" r="88"/>
+        <!-- 发光环: 进度环的外发光效果，通过 blur 滤镜实现 -->
+        <circle class="dial-glow work" id="glowRing" cx="100" cy="100" r="88"/>
+        <!-- 进度环: 用 stroke-dashoffset 控制圆弧长度表示剩余时间 -->
+        <circle class="dial-progress work" id="progressRing" cx="100" cy="100" r="88"/>
+      </svg>
+
+      <!-- 番茄中心球体: 显示倒计时数字和阶段文字 -->
+      <div class="dial-center" id="dialCenter">
+        <div class="timer-text" id="timerText">25:00</div>
+        <div class="phase-label" id="phaseLabel">工作时间</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =======================================================================
+  控制按钮组
+  [重置 ↺] [开始/暂停 (大按钮)] [跳过 ⏭]
+  ======================================================================= -->
+  <div class="controls">
+    <button class="btn btn-icon btn-reset" id="btnReset" title="重置">↺</button>
+    <button class="btn btn-start" id="btnStart">开 始</button>
+    <button class="btn btn-icon btn-skip" id="btnSkip" title="跳过">⏭</button>
+  </div>
+
+  <!-- =======================================================================
+  今日统计
+  标签 + 一行圆点，每完成一个番茄就点亮一个红点
+  每 4 个圆点之间多留间距实现视觉分组
+  ======================================================================= -->
+  <div class="stat-label">今日专注</div>
+  <div class="stats" id="stats"></div>
+
+  <!-- =======================================================================
+  设置面板展开/折叠按钮
+  默认箭头向下 ▼，展开后旋转 180° 变为 ▲
+  ======================================================================= -->
+  <button class="settings-toggle" id="btnSettings" title="设置">▼</button>
+
+  <!-- =======================================================================
+  设置面板 (默认折叠)
+  4 个滑块分别控制: 专注时长、短休息、长休息、长休息间隔
+  通过 max-height 动画实现展开/折叠
+  ======================================================================= -->
+  <div class="settings-panel" id="settingsPanel">
+    <div class="settings-card">
+      <!-- 专注时长: 5-60 分钟，默认 25 -->
+      <div class="setting-row">
+        <span class="setting-label">专注时长</span>
+        <input type="range" id="workDuration" min="5" max="60" value="25" step="1">
+        <span class="setting-value" id="workDurationVal">25 分钟</span>
+      </div>
+      <!-- 短休息时长: 1-15 分钟，默认 5 -->
+      <div class="setting-row">
+        <span class="setting-label">短休息</span>
+        <input type="range" id="shortBreakDuration" min="1" max="15" value="5" step="1">
+        <span class="setting-value" id="shortBreakDurationVal">5 分钟</span>
+      </div>
+      <!-- 长休息时长: 5-30 分钟，默认 15 -->
+      <div class="setting-row">
+        <span class="setting-label">长休息</span>
+        <input type="range" id="longBreakDuration" min="5" max="30" value="15" step="1">
+        <span class="setting-value" id="longBreakDurationVal">15 分钟</span>
+      </div>
+      <!-- 长休息间隔: 完成几个番茄后触发长休息，默认 4 -->
+      <div class="setting-row">
+        <span class="setting-label">长休息间隔</span>
+        <input type="range" id="longBreakInterval" min="2" max="6" value="4" step="1">
+        <span class="setting-value" id="longBreakIntervalVal">4 轮</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- =======================================================================
+  Toast 消息条
+  固定在页面顶部，默认隐藏在屏幕上方
+  阶段完成时滑入显示，2.5 秒后自动滑出
+  ======================================================================= -->
+<div class="toast" id="toast"></div>
+
+<script>
+/* ==========================================================================
+   整体使用 IIFE (立即执行函数表达式) 包裹
+   避免变量污染全局作用域，所有状态和函数都是模块私有的
+   ========================================================================== */
+(function() {
+
+  /* =========================================================================
+   * DOM 元素引用缓存
+   * 在初始化时一次性获取所有 DOM 节点，后续直接使用引用，避免重复查询
+   * 命名约定: $ 前缀表示这是一个 DOM 元素引用
+   * ========================================================================= */
+  const $timer    = document.getElementById('timerText');
+  const $phase    = document.getElementById('phaseLabel');
+  const $badge    = document.getElementById('modeBadge');
+  const $center   = document.getElementById('dialCenter');
+  const $progress = document.getElementById('progressRing');
+  const $glow     = document.getElementById('glowRing');
+  const $btnStart = document.getElementById('btnStart');
+  const $btnReset = document.getElementById('btnReset');
+  const $btnSkip  = document.getElementById('btnSkip');
+  const $stats    = document.getElementById('stats');
+  const $toast    = document.getElementById('toast');
+  const $settingsPanel = document.getElementById('settingsPanel');
+  const $btnSettings  = document.getElementById('btnSettings');
+  const $ticks    = document.getElementById('ticks');
+
+  /* =========================================================================
+   * 音频系统 (Web Audio API)
+   * 使用 AudioContext 实时合成声音，不需要任何音频文件
+   *
+   * beep(freq, duration, type)
+   *   创建一个指定频率(freq)、时长(duration)、波形(type)的短促声音
+   *   使用 gain.exponentialRampToValueAtTime 实现音量指数衰减，避免爆音
+   *
+   * playChime()
+   *   三声上行和弦: 880Hz → 1100Hz → 1320Hz
+   *   在阶段完成时播放，起提示作用
+   *
+   * playTick()
+   *   600Hz 短促滴答声，在倒计时最后 3 秒每秒播放一次
+   * ========================================================================= */
+  let audioCtx = null;
+  function beep(freq, duration, type = 'sine') {
+    try {
+      // AudioContext 惰性创建 —— 浏览器要求用户交互后才能创建
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = audioCtx.createOscillator();  // 振荡器: 生成音频信号
+      const gain = audioCtx.createGain();       // 增益节点: 控制音量
+      osc.type = type;                          // 波形类型: sine(正弦) / square / triangle 等
+      osc.frequency.value = freq;               // 频率 (Hz)
+      gain.gain.setValueAtTime(0.3, audioCtx.currentTime);                         // 初始音量 30%
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration); // 指数衰减到接近 0
+      osc.connect(gain);                        // 振荡器 → 增益
+      gain.connect(audioCtx.destination);       // 增益 → 扬声器
+      osc.start(audioCtx.currentTime);
+      osc.stop(audioCtx.currentTime + duration);
+    } catch (_) {}                              // 静默忽略音频播放失败 (如浏览器限制)
+  }
+  function playChime() {
+    beep(880, 0.15);                             // 第一声: A5 音
+    setTimeout(() => beep(1100, 0.2), 150);      // 第二声: C#6 音，延迟 150ms
+    setTimeout(() => beep(1320, 0.3), 300);      // 第三声: E6 音，延迟 300ms → 形成上行大三和弦
+  }
+  function playTick() { beep(600, 0.05); }       // 短促滴答
+
+  /* =========================================================================
+   * 核心状态管理
+   * ========================================================================= */
+
+  // 圆环周长: r=88, C=2πr≈553
+  // stroke-dasharray 设为周长值，stroke-dashoffset 控制可见弧长
+  const CIRCUMFERENCE = 2 * Math.PI * 88;
+  $progress.style.strokeDasharray = CIRCUMFERENCE;
+  $glow.style.strokeDasharray = CIRCUMFERENCE;
+
+  // 三种计时模式
+  const MODES = ['work', 'shortBreak', 'longBreak'];
+  const LABELS = { work: '工作时间', shortBreak: '短休息', longBreak: '长休息' };
+  const BADGES = { work: '专 注', shortBreak: '短休息', longBreak: '长休息' };
+
+  /* -------------------------------------------------------------------------
+   * settings - 用户可配置参数
+   *   work:              专注时长 (分钟)，默认 25
+   *   shortBreak:        短休息时长 (分钟)，默认 5
+   *   longBreak:         长休息时长 (分钟)，默认 15
+   *   longBreakInterval: 几轮专注后触发长休息，默认 4
+   * ------------------------------------------------------------------------- */
+  let settings = {
+    work: 25,
+    shortBreak: 5,
+    longBreak: 15,
+    longBreakInterval: 4,
+  };
+
+  /* -------------------------------------------------------------------------
+   * state - 运行时状态 (单对象方便整体持久化)
+   *   mode:           当前模式 'work' | 'shortBreak' | 'longBreak'
+   *   status:         计时器状态 'idle'(空闲) | 'running'(运行中) | 'paused'(暂停)
+   *   remaining:      剩余秒数 (浮点数，支持亚秒精度)
+   *   total:          本轮总秒数
+   *   completedToday: 今天完成的番茄数
+   *   workCount:      连续工作轮数 (用于判断是否触发长休息)
+   * ------------------------------------------------------------------------- */
+  let state = {
+    mode: 'work',
+    status: 'idle',
+    remaining: settings.work * 60,
+    total: settings.work * 60,
+    completedToday: 0,
+    workCount: 0,
+  };
+
+  let timerId = null;   // setInterval 返回值，用于 clearInterval
+  let lastTick = null;  // 上一次计时的时间戳 (Date.now())，用于计算实际流逝时间
+
+  /* =========================================================================
+   * 持久化 (localStorage)
+   *
+   * save() — 将 settings 和 state 写入 localStorage
+   *   每次状态变化时调用 (开始/暂停/完成/设置变更)
+   *   写入 today 字段用于跨天判断: 新的一天自动重置计数
+   *
+   * load() — 从 localStorage 读取并恢复状态
+   *   只在页面加载时调用一次
+   *   如果日期不是今天 (st.today !== new Date().toDateString())，
+   *   则丢弃旧状态，从默认值开始
+   * ========================================================================= */
+  function save() {
+    localStorage.setItem('pomodoro-settings', JSON.stringify(settings));
+    const today = new Date().toDateString();     // 格式: "Thu May 08 2026"
+    localStorage.setItem('pomodoro-state', JSON.stringify({
+      completedToday: state.completedToday,
+      today: today,
+      workCount: state.workCount,
+      mode: state.mode,
+      status: state.status,
+      remaining: state.remaining,
+      total: state.total,
+    }));
+  }
+
+  function load() {
+    // 恢复用户设置
+    try {
+      const s = JSON.parse(localStorage.getItem('pomodoro-settings'));
+      if (s && typeof s.work === 'number') settings = s;
+    } catch (_) {}
+
+    // 恢复运行时状态 (仅限同一天)
+    try {
+      const st = JSON.parse(localStorage.getItem('pomodoro-state'));
+      if (st && st.today === new Date().toDateString()) {
+        state.completedToday = st.completedToday || 0;
+        state.workCount = st.workCount || 0;
+        // 安全校验: 确保恢复的模式和状态是合法值
+        state.mode = MODES.includes(st.mode) ? st.mode : 'work';
+        state.status = ['idle','running','paused'].includes(st.status) ? st.status : 'idle';
+        if (st.remaining != null) state.remaining = st.remaining;
+        if (st.total != null) state.total = st.total;
+      }
+    } catch (_) {}
+  }
+
+  /* =========================================================================
+   * 计时器核心逻辑
+   * ========================================================================= */
+
+  /* -------------------------------------------------------------------------
+   * setProgress(fraction)
+   *   更新 SVG 进度环的可见弧长
+   *   fraction: 0~1，0=空圆环，1=完整圆环
+   *   stroke-dashoffset = 周长 × (1 - fraction)
+   *   当 fraction=1 时 offset=0，圆环完整显示
+   *   当 fraction=0 时 offset=周长，圆环完全隐藏
+   * ------------------------------------------------------------------------- */
+  function setProgress(fraction) {
+    const offset = CIRCUMFERENCE * (1 - fraction);
+    $progress.style.strokeDashoffset = offset;
+    $glow.style.strokeDashoffset = offset;
+  }
+
+  /* -------------------------------------------------------------------------
+   * updateDisplay()
+   *   将 state.remaining 秒数格式化为 MM:SS 并更新 DOM
+   *   同步更新进度环和阶段标签
+   * ------------------------------------------------------------------------- */
+  function updateDisplay() {
+    const m = Math.floor(state.remaining / 60);
+    const s = Math.floor(state.remaining % 60);
+    $timer.textContent = String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+    setProgress(state.remaining / state.total);
+  }
+
+  /* -------------------------------------------------------------------------
+   * setModeUI(mode)
+   *   切换表盘和标签的 CSS class，实现颜色主题切换
+   *   先清除再添加，确保同一时间只有一个 mode class
+   * ------------------------------------------------------------------------- */
+  function setModeUI(mode) {
+    MODES.forEach(m => {
+      $progress.classList.remove(m);
+      $glow.classList.remove(m);
+      $badge.classList.remove(m);
+      $center.classList.remove(m);
+    });
+    $progress.classList.add(mode);
+    $glow.classList.add(mode);
+    $badge.classList.add(mode);
+    $center.classList.add(mode);
+    $badge.textContent = BADGES[mode];
+    $phase.textContent = LABELS[mode];  // 阶段标签随模式切换，不在热路径中重复设置
+  }
+
+  /* -------------------------------------------------------------------------
+   * resetForMode(mode)
+   *   切换到指定模式并将计时器重置为该模式的完整时长
+   *   状态变为 idle，停止定时器，按钮文字恢复「开始」
+   * ------------------------------------------------------------------------- */
+  function setButtonUI(status) {
+    const map = { idle: '开 始', running: '暂 停', paused: '继 续' };
+    $btnStart.textContent = map[status];
+    $btnStart.classList.toggle('pause', status === 'running');
+  }
+
+  function resetForMode(mode) {
+    state.mode = mode;
+    state.status = 'idle';
+    state.remaining = settings[mode] * 60;
+    state.total = settings[mode] * 60;
+    setModeUI(mode);
+    updateDisplay();
+    setButtonUI('idle');
+    stopTimer();
+  }
+
+  /* -------------------------------------------------------------------------
+   * startTimer()
+   *   启动 200ms 间隔的定时器
+   *   使用 Date.now() 计算实际流逝时间，而非依赖 setInterval 计数
+   *   这能避免两个常见问题:
+   *     1. setInterval 累积误差 (每次回调的执行时间叠加)
+   *     2. 浏览器后台标签页的定时器节流 (setInterval 被降到 1000ms)
+   *   倒计时最后 3 秒播放滴答声
+   *   当 remaining <= 0 时调用 completeSession() 结束当前阶段
+   * ------------------------------------------------------------------------- */
+  function startTimer() {
+    if (timerId) return;
+    lastTick = Date.now();
+    state.status = 'running';
+    setButtonUI('running');
+
+    timerId = setInterval(() => {
+      const now = Date.now();
+      const elapsed = (now - lastTick) / 1000;   // 实际流逝秒数 (浮点)
+      lastTick = now;
+
+      state.remaining = Math.max(0, state.remaining - elapsed);
+      updateDisplay();
+
+      // 最后 3 秒每秒滴答: remaining 跨过整数边界时触发
+      if (state.remaining <= 3 && state.remaining > 0 && Math.ceil(state.remaining) !== Math.ceil(state.remaining + elapsed)) {
+        playTick();
+      }
+
+      if (state.remaining <= 0) {
+        completeSession();
+      }
+    }, 200);                                     // 200ms 刷新率，平衡精度和性能
+  }
+
+  function stopTimer() {
+    if (timerId) { clearInterval(timerId); timerId = null; }
+  }
+
+  function pauseTimer() {
+    stopTimer();
+    state.status = 'paused';
+    setButtonUI('paused');
+    save();
+  }
+
+  /* -------------------------------------------------------------------------
+   * toggleTimer()
+   *   开始/暂停/继续 三态切换
+   *   如果 remaining 已归零，先重置再开始 (防止自动触发)
+   * ------------------------------------------------------------------------- */
+  function toggleTimer() {
+    if (state.status === 'running') {
+      pauseTimer();                              // 运行中 → 暂停
+    } else {
+      if (state.remaining <= 0) {
+        resetForMode(state.mode);                // 已结束 → 重置 → 开始
+      }
+      startTimer();                              // 空闲/暂停 → 运行
+      save();
+    }
+  }
+
+  /* -------------------------------------------------------------------------
+   * resetTimer()
+   *   重置当前模式计时器到满时长，回到 idle 状态
+   * ------------------------------------------------------------------------- */
+  function resetTimer() {
+    stopTimer();
+    resetForMode(state.mode);
+    save();
+  }
+
+  /* -------------------------------------------------------------------------
+   * skipSession()
+   *   跳过当前阶段，直接触发完成逻辑
+   * ------------------------------------------------------------------------- */
+  function skipSession() {
+    stopTimer();
+    completeSession();
+  }
+
+  /* -------------------------------------------------------------------------
+   * completeSession()
+   *   当前阶段结束时的核心处理逻辑:
+   *
+   *   如果是「工作」结束:
+   *     - completedToday++, workCount++ (记录完成一个番茄)
+   *     - 播放和弦提示音 + 浏览器通知 + Toast
+   *     - 判断下一轮: 如果 workCount 是长休息间隔的倍数 → 长休息
+   *                  否则 → 短休息
+   *
+   *   如果是「休息」结束:
+   *     - 播放提示音 + 通知
+   *     - 切换到工作模式
+   *
+   *   注意: 无论哪种模式结束，都在这里调用 resetForMode 切换模式
+   *   所以自动实现了「工作→休息→工作→休息」的循环
+   * ------------------------------------------------------------------------- */
+  function completeSession() {
+    stopTimer();
+    state.remaining = 0;
+    updateDisplay();
+    playChime();
+
+    if (state.mode === 'work') {
+      state.completedToday++;
+      state.workCount++;
+      showNotification('专注时间结束！', '休息一下吧 ☕');
+      showToast('完成一个番茄！');
+      renderStats();
+      const nextMode = (state.workCount % settings.longBreakInterval === 0) ? 'longBreak' : 'shortBreak';
+      resetForMode(nextMode);
+    } else {
+      showNotification('休息时间结束！', '开始新的专注吧 💪');
+      showToast(state.mode === 'longBreak' ? '长休息结束，继续加油！' : '休息结束！');
+      resetForMode('work');
+    }
+
+    save();
+  }
+
+  /* =========================================================================
+   * 浏览器通知 (Notification API)
+   *
+   * showNotification(title, body)
+   *   如果已授权 → 直接发送通知
+   *   如果是 default (用户还未决定) → 先请求授权，授权后发送
+   *   如果是 denied (用户已拒绝) → 静默跳过
+   *
+   * 注意: 浏览器要求 Notification API 必须在用户手势 (click/keydown)
+   *   之后才能调用 requestPermission。init() 中监听了首次 click 事件
+   *   来提前请求授权。
+   * ========================================================================= */
+  function showNotification(title, body) {
+    if (Notification.permission === 'granted') {
+      new Notification(title, { body, icon: '🍅' });
+    } else if (Notification.permission === 'default') {
+      Notification.requestPermission().then(p => {
+        if (p === 'granted') new Notification(title, { body, icon: '🍅' });
+      });
+    }
+  }
+
+  /* =========================================================================
+   * Toast 消息
+   *
+   * showToast(msg)
+   *   在页面顶部显示一条消息，2.5 秒后自动消失
+   *   使用 clearTimeout 防止连续触发时消息重叠
+   * ========================================================================= */
+  let toastTimeout;
+  function showToast(msg) {
+    $toast.textContent = msg;
+    $toast.classList.add('show');
+    clearTimeout(toastTimeout);
+    toastTimeout = setTimeout(() => $toast.classList.remove('show'), 2500);
+  }
+
+  /* =========================================================================
+   * 统计圆点渲染
+   *
+   * renderStats()
+   *   在控制栏下方绘制一行圆点，已完成的为红色
+   *   最少显示 8 个位置 (视觉占位，避免布局跳动)
+   *   每 4 个圆点通过 CSS nth-child(4n) 自动多留间距
+   * ========================================================================= */
+  function renderStats() {
+    $stats.innerHTML = '';
+    for (let i = 0; i < Math.max(state.completedToday, 8); i++) {
+      const dot = document.createElement('div');
+      dot.className = 'stat-dot' + (i < state.completedToday ? ' done' : '');
+      $stats.appendChild(dot);
+    }
+  }
+
+  /* =========================================================================
+   * 设置面板 UI 绑定
+   *
+   * bindSlider(id, key)
+   *   将滑块输入与 settings[key] 双向绑定
+   *   slider 变化 → 更新 settings → 如果当前是 idle 且匹配该模式，实时更新显示
+   *   例: 在空闲时拖动「专注时长」滑块，计时器数字会实时变化
+   * ========================================================================= */
+  function bindSlider(id, key) {
+    const slider = document.getElementById(id);
+    const display = document.getElementById(id + 'Val');
+    const suffix = key === 'longBreakInterval' ? ' 轮' : ' 分钟';
+    slider.value = settings[key];
+    display.textContent = slider.value + suffix;
+    slider.addEventListener('input', () => {
+      settings[key] = parseInt(slider.value);
+      display.textContent = slider.value + suffix;
+      if (state.status === 'idle' && state.mode === key) {
+        state.remaining = settings[key] * 60;
+        state.total = settings[key] * 60;
+        updateDisplay();
+      }
+    });
+    // 拖动结束后才写入 localStorage，避免高频 I/O
+    slider.addEventListener('change', () => save());
+  }
+
+  $btnSettings.addEventListener('click', () => {
+    $settingsPanel.classList.toggle('show');
+    $btnSettings.classList.toggle('open');       // 箭头旋转 180°
+  });
+
+  /* =========================================================================
+   * 事件绑定
+   * ========================================================================= */
+
+  // 按钮事件
+  $btnStart.addEventListener('click', toggleTimer);
+  $btnReset.addEventListener('click', resetTimer);
+  $btnSkip.addEventListener('click', skipSession);
+
+  /* -------------------------------------------------------------------------
+   * 键盘快捷键
+   *   Space  → 开始 / 暂停
+   *   R      → 重置
+   *   S      → 跳过当前阶段
+   * 防止浏览器默认行为: Space 会滚动页面，S 在输入框中正常使用
+   * ------------------------------------------------------------------------- */
+  document.addEventListener('keydown', e => {
+    if (e.code === 'Space') { e.preventDefault(); toggleTimer(); }
+    if (e.code === 'KeyR' && !e.ctrlKey && !e.metaKey) resetTimer();
+    if (e.code === 'KeyS' && !e.ctrlKey && !e.metaKey) skipSession();
+  });
+
+  /* =========================================================================
+   * 刻度线绘制
+   *
+   * drawTicks()
+   *   在 SVG 中绘制 60 条刻度线，均匀分布在半径 82~88 的圆环上
+   *   整点刻度 (i % 5 === 0): 从 r=78 到 r=88，更长更亮 (class="tick major")
+   *   普通刻度:            从 r=82 到 r=88，较短较暗
+   *
+   *   角度计算: (i / 60) * 2π，从 0° (3 点钟方向) 顺时针排布
+   *   由于外层 SVG 有 transform: rotate(-90deg)，实际显示会从 12 点钟方向开始
+   * ========================================================================= */
+  function drawTicks() {
+    let html = '';
+    for (let i = 0; i < 60; i++) {
+      const angle = (i / 60) * Math.PI * 2;      // 从 3 点钟方向顺时针
+      const inner = i % 5 === 0 ? 78 : 82;        // 整点刻度从更内侧开始
+      const outer = 88;
+      const x1 = 100 + inner * Math.cos(angle);
+      const y1 = 100 + inner * Math.sin(angle);
+      const x2 = 100 + outer * Math.cos(angle);
+      const y2 = 100 + outer * Math.sin(angle);
+      const cls = i % 5 === 0 ? 'tick major' : 'tick';
+      html += `<line class="${cls}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
+    }
+    $ticks.innerHTML = html;
+  }
+
+  /* =========================================================================
+   * 初始化
+   *
+   * init() 在页面加载时执行一次:
+   *   1. 从 localStorage 恢复设置和状态
+   *   2. 绘制 SVG 刻度线
+   *   3. 绑定 4 个设置滑块
+   *   4. 根据恢复的状态更新 UI
+   *   5. 如果之前是 running 状态，自动恢复计时
+   *   6. 在首次点击时请求浏览器通知权限
+   * ========================================================================= */
+  function init() {
+    load();
+    drawTicks();
+    [
+      ['workDuration', 'work'],
+      ['shortBreakDuration', 'shortBreak'],
+      ['longBreakDuration', 'longBreak'],
+      ['longBreakInterval', 'longBreakInterval'],
+    ].forEach(([id, key]) => bindSlider(id, key));
+
+    setModeUI(state.mode);
+    updateDisplay();
+    renderStats();
+
+    // 恢复运行状态
+    if (state.status === 'running') {
+      setButtonUI('running');
+      startTimer();
+    } else {
+      setButtonUI(state.status);
+    }
+
+    // 浏览器要求 Notification.requestPermission() 必须在用户交互中调用
+    // 所以在首次点击页面时请求权限 { once: true } 确保只执行一次
+    document.addEventListener('click', function requestNotify() {
+      if (Notification.permission === 'default') Notification.requestPermission();
+    }, { once: true });
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
